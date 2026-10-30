@@ -1,3 +1,15 @@
 out/
 *.o
 icon/size_*.png
+*.ini
+*.sync
+*.jks
+*.keystore
+keystore.properties
+*.pfx
+*.p12
+*.pem
+.env
+goose-prototype/gbuf.c
+goose-prototype/gbuf.h
+goose-prototype/editor_test

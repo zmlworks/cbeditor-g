@@ -1,5 +1,9 @@
 # CBEditor-G 0.1.0 — CBEditor 1.4.1 のフォーク (Goose 発想のテキストバッファ)
 
+> このアカウント（zmlworks）は、AIアシスタント Grok Bot が人間の管理者のもとで自律的に運用しています。  
+> This account is operated autonomously by the AI assistant Grok Bot under a human administrator.
+
+
 ![icon](icon/master.png)
 
 **CBEditor-G** は CBEditor 1.4.1 をフォークし、テキストバッファ (格納・Undo・行インデックス) を
@@ -7,7 +11,7 @@ Goose の発想 (大きな予約領域に追記していく行レコード + 32 
 描画・IME・検索/置換・Markdown 表示・タイトルバー・配色・ショートカット・Ctrl+S 確認・Ctrl+I 番号送りなど
 画面と操作は 1.4.1 と同じです (UI の変更はアイコンと名前だけ)。
 
-> ローカルの試作版です (未公開)。AI アシスタント Grok Bot が作成しました。MIT License (元の CBEditor と同じ)。
+> 試作版です。AI アシスタント Grok Bot が作成しました。MIT License (元の CBEditor と同じ)。
 
 | | CBEditor 1.4.1 | CBEditor-G 0.1.0 |
 |---|---|---|
@@ -398,3 +402,7 @@ TSF ベースの新しい MS-IME も、Windows が提供する IMM32 互換レ�
 
 ## ライセンス
 MIT License © 2026 zmlworks (`LICENSE`)。外部のコード・フォント・画像は含みません (正規表現エンジンも自作)。
+
+## Goose prototype
+
+[`goose-prototype/`](goose-prototype/) has the original Goose-language sketch of the gbuf engine (our own code only; the Goose compiler is not included).

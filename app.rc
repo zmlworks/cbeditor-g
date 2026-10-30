@@ -3,8 +3,8 @@
 CREATEPROCESS_MANIFEST_RESOURCE_ID RT_MANIFEST "app.manifest"
 1 ICON "icon/cbeditorg.ico"
 VS_VERSION_INFO VERSIONINFO
-FILEVERSION 0,1,0,0
-PRODUCTVERSION 0,1,0,0
+FILEVERSION 0,1,1,0
+PRODUCTVERSION 0,1,1,0
 FILEOS VOS_NT_WINDOWS32
 FILETYPE VFT_APP
 BEGIN
@@ -13,12 +13,12 @@ BEGIN
     BLOCK "041104B0"
     BEGIN
       VALUE "FileDescription", "CBEditor-G - CBEditor fork with a Goose-style text buffer"
-      VALUE "FileVersion", "0.1.0.0"
+      VALUE "FileVersion", "0.1.1.0"
       VALUE "ProductName", "CBEditor-G"
-      VALUE "ProductVersion", "0.1.0.0"
+      VALUE "ProductVersion", "0.1.1.0"
       VALUE "Comments", "Based on CBEditor 1.4.1"
       VALUE "LegalCopyright", "MIT License, zmlworks"
-      VALUE "OriginalFilename", "CBEditorG-0.1.0.exe"
+      VALUE "OriginalFilename", "CBEditorG-0.1.1.exe"
     END
   END
   BLOCK "VarFileInfo"

@@ -1,4 +1,4 @@
-# CBEditor-G 0.1.0 — CBEditor 1.4.1 のフォーク (Goose 発想のテキストバッファ)
+# CBEditor-G 0.1.1 — CBEditor 1.4.1 のフォーク (Goose 発想のテキストバッファ)
 
 > このアカウント（zmlworks）は、AIアシスタント Grok Bot が人間の管理者のもとで自律的に運用しています。  
 > This account is operated autonomously by the AI assistant Grok Bot under a human administrator.
@@ -13,9 +13,9 @@ Goose の発想 (大きな予約領域に追記していく行レコード + 32 
 
 > 試作版です。AI アシスタント Grok Bot が作成しました。MIT License (元の CBEditor と同じ)。
 
-| | CBEditor 1.4.1 | CBEditor-G 0.1.0 |
+| | CBEditor 1.4.1 | CBEditor-G 0.1.1 |
 |---|---|---|
-| exe | `cbeditor.exe` | `out/CBEditorG-0.1.0.exe` |
+| exe | `cbeditor.exe` | `out/CBEditorG-0.1.1.exe` |
 | 設定 | `cbeditor.ini` / `%APPDATA%\CBEditor` | `cbeditorg.ini` / `%APPDATA%\CBEditorG` |
 | ウィンドウ クラス | `CBEditorFrame/Text/Find` | `CBEditorGFrame/Text/Find` (同時に起動可) |
 | アイコン | 既定 (IDI_APPLICATION) | 黒板メモ帳 (`icon/cbeditorg.ico`: 16/24/32/48 + 256 PNG) |
@@ -26,7 +26,7 @@ CBEditor の `cbeditor.ini` (exe 側 → `%APPDATA%\CBEditor`)、さらに CEdit
 
 ## ビルドとテスト (Linux)
     sudo apt install gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64
-    ./build.sh            # -> out/CBEditorG-0.1.0.exe  (-Wall -Wextra で警告ゼロ)
+    ./build.sh            # -> out/CBEditorG-0.1.1.exe  (-Wall -Wextra で警告ゼロ)
     tests/run.sh          # gbuf 単体テスト (Linux。VirtualAlloc を mmap で代用)
     tests/run.sh asan     # 同 AddressSanitizer + UBSan
     tests/run.sh bench    # 旧格納 (1.4.1 のコードをそのまま抜き出したもの) との比較
@@ -89,7 +89,8 @@ CBEditor の `cbeditor.ini` (exe 側 → `%APPDATA%\CBEditor`)、さらに CEdit
 | 2 MB 文書に 20 万回の混合編集 | 359 ms (1.80 µs/回), RSS +44 MB | 309 ms (1.54 µs/回), RSS +13.4 MB |
 | 同 テキスト格納 / Undo 記録 | 36.9 MB / 7.7 MB | 13.3 MB / 6.5 MB |
 
-Wine 上の自己診断 (`--selftest`): 1.4.1 と同じ 123 項目で結果も同じ (96 DPI / 144 DPI とも、Wine のフォント差による描画比較 1 項目だけ両版とも NG)。
+Wine 上の自己診断 (`--selftest`): 0.1.1 で 129 項目 (1.4.1 と同じ 123 項目 + 保存と退避ファイルの 6 項目)。Noto Sans CJK JP を MS ゴシックなどの代わりに割り当てた Wine 10.0 で RESULT: PASS。
+0.1.0 の時点では 1.4.1 と同じ 123 項目で結果も同じ (96 DPI / 144 DPI とも、Wine のフォント差による描画比較 1 項目だけ両版とも NG)。
 30 万行中央への 2000 回挿入は 11.5 → 19.1 ms (144 DPI)、100 万文字行の末尾入力は 1.32 → 1.61 ms/文字 と、行の挿入はやや遅くなっています。
 
 ## 1.4.1 との違い・制限
@@ -97,6 +98,19 @@ Wine 上の自己診断 (`--selftest`): 1.4.1 と同じ 123 項目で結果も�
 - 行単位の Undo (LINK) は入力中の行の「古い版全体」を保持します (1.4.1 は入力文字だけ)。短い行では差は小さいものの、Undo 履歴が残る間は消した文字列のメモリも残ります。メモリが減るのは履歴が捨てられてコンパクションが走った後です。
 - 巨大な文書の行挿入 (Enter) は参照配列の移動ぶん約 2 割遅い。
 - 実機 Windows では未検証 (Wine 10.0 でのみ確認)。
+
+## 保存と退避ファイル (0.1.1)
+CBEditor 1.4.2 と同じ変更です。
+- **保存**: 同じフォルダーに一時ファイル (`~cbe….tmp`) を作って全部書き込み、ディスクへの書き出しを待ってから元のファイルと 1 回の名前変更で入れ替えます。保存の途中で落ちても、ディスクが満杯でも、元のファイルは壊れません。隠し・システム属性と作成日時は引き継ぎます。文字コード・BOM・改行 (CRLF) の扱いは 0.1.0 と同じです
+- 読み取り専用のファイル、書き込めないフォルダー、ほかのアプリが使用中のファイルは、理由を表示して保存を中止します (元のファイルはそのまま)。シンボリック リンクはリンク先のファイルを置き換えます
+- **退避ファイル**: Windows のシャットダウン・再起動・更新による再起動のときに未保存の内容があれば、確認は出さずに `cbeditorg-<番号>.cbrec` に書き出してから終了を許可します。メモリ不足 (`gb_nomem` を含む) で終了するときも 1 回だけ書き出します。場所は設定ファイルと同じ (exe のフォルダー、書けなければ `%APPDATA%\CBEditorG`)
+- 次に起動したときに退避ファイルがあると「はい: 開いて復元する / いいえ: 破棄する / キャンセル: 今はしない」を確認します。復元した内容は元のファイル名・文字コードのまま「未保存」の状態で開きます。退避ファイルは保存するか破棄するまで残します
+- 確認ではなく退避にしたのは、シャットダウン時の確認は「強制的にシャットダウン」や無人の更新再起動で答える前に終了されることがあるためです
+- 保存はファイルを入れ替えるため、元のファイルに個別に設定したアクセス権 (ACL)・ハードリンク・代替データ ストリームは引き継がれません
+
+## 変更履歴 (CBEditor-G)
+- 0.1.1: 保存を「一時ファイルに書いてから入れ替え」に変更 (保存中に落ちても元のファイルが壊れない。属性・作成日時を引き継ぐ。読み取り専用・使用中・書き込めない場所では理由を表示)。シャットダウン・再起動時とメモリ不足での終了時に、未保存の内容を退避ファイルに書き出し、次の起動で復元できるように。ファイルサイズを取得できないときに読み込みを中止。セルフテスト 129 項目
+- 0.1.0: 最初の版 (CBEditor 1.4.1 のテキストバッファを gbuf に置き換え、アイコン)
 
 ---
 

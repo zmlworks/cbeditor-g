@@ -1,4 +1,104 @@
-# CBEditor 1.4.1 — IME インライン変換対応の自前描画テキストエディタ (Win32 / C)
+# CBEditor-G 0.1.0 — CBEditor 1.4.1 のフォーク (Goose 発想のテキストバッファ)
+
+![icon](icon/master.png)
+
+**CBEditor-G** は CBEditor 1.4.1 をフォークし、テキストバッファ (格納・Undo・行インデックス) を
+Goose の発想 (大きな予約領域に追記していく行レコード + 32 ビット参照 + 版の追記 + コピー GC) で作り直したものです。
+描画・IME・検索/置換・Markdown 表示・タイトルバー・配色・ショートカット・Ctrl+S 確認・Ctrl+I 番号送りなど
+画面と操作は 1.4.1 と同じです (UI の変更はアイコンと名前だけ)。
+
+> ローカルの試作版です (未公開)。AI アシスタント Grok Bot が作成しました。MIT License (元の CBEditor と同じ)。
+
+| | CBEditor 1.4.1 | CBEditor-G 0.1.0 |
+|---|---|---|
+| exe | `cbeditor.exe` | `out/CBEditorG-0.1.0.exe` |
+| 設定 | `cbeditor.ini` / `%APPDATA%\CBEditor` | `cbeditorg.ini` / `%APPDATA%\CBEditorG` |
+| ウィンドウ クラス | `CBEditorFrame/Text/Find` | `CBEditorGFrame/Text/Find` (同時に起動可) |
+| アイコン | 既定 (IDI_APPLICATION) | 黒板メモ帳 (`icon/cbeditorg.ico`: 16/24/32/48 + 256 PNG) |
+
+設定は `cbeditorg.ini` (exe と同じフォルダー → `%APPDATA%\CBEditorG`) を読みます。どちらも無いときだけ、
+CBEditor の `cbeditor.ini` (exe 側 → `%APPDATA%\CBEditor`)、さらに CEditor の `editor.ini` を **読み取り専用**で引き継ぎます。
+保存先は常に `cbeditorg.ini` で、`cbeditor.ini` / `editor.ini` には一切書き込みません。
+
+## ビルドとテスト (Linux)
+    sudo apt install gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64
+    ./build.sh            # -> out/CBEditorG-0.1.0.exe  (-Wall -Wextra で警告ゼロ)
+    tests/run.sh          # gbuf 単体テスト (Linux。VirtualAlloc を mmap で代用)
+    tests/run.sh asan     # 同 AddressSanitizer + UBSan
+    tests/run.sh bench    # 旧格納 (1.4.1 のコードをそのまま抜き出したもの) との比較
+    python3 icon/make_icon.py   # アイコン再生成 (Pillow + numpy)
+
+ファイル: `gbuf.h` / `gbuf.c` 新しいバッファ エンジン (editor.c が `#include`) / `tests/test_gbuf.c` 参照モデル比較テスト /
+`bench/` 新旧比較 / `icon/` アイコン (元画像・生成スクリプト・プレビュー `icon/preview.png`)。
+
+## gbuf — テキストバッファ エンジン
+
+### メモリ: 動かない予約領域
+- 領域ごとに `VirtualAlloc(MEM_RESERVE)` で大きく予約し (テキスト 16 GB × 2 面、行順 4 GB、行開始 8 GB、Undo リンク 4 GB、Undo 記録 256 MB)、
+  使った分だけ 1 MB 単位で `MEM_COMMIT` します。**再確保 (realloc) がなく、ポインタは動きません。** 予約はアドレス空間だけで、物理メモリは使いません。
+- Linux では同じ関数を `mmap(PROT_NONE)` + `mprotect` + `madvise(MADV_DONTNEED)` で代用し、エンジンをそのまま単体テストできます。
+
+### 行レコードと 32 ビット参照
+- 1 行 = 1 レコード `{u32 len, u32 cap}` + UTF-16 本文 (行末の `\n` を含む)。8 バイト境界。
+- 参照 `ref = 面<<31 | オフセット/8` (u32)。1 面 16 GB まで。
+- 文書は「参照の配列 (`ord`)」。行開始位置は遅延シフト付きの配列 (`ls`: 編集位置から後ろは差分を後でまとめて足す) と直近アクセスのヒント。
+- 1.4.1 のピーステーブルと違い、**どの行も常に 1 つの連続したメモリ**です (`LineContiguous` は常に真。検索・描画は直接ポインタで読む)。
+
+### 編集 = 新しい版を追記
+- 行内の編集は新しいレコードを末尾に追記し、`ord` の参照を差し替えるだけ。古い版は消さずに残ります (Undo がそれを指す)。
+- 入力中の行は少し余裕 (cap) を持たせて確保し、Undo が古い版を必要としない間 (「hot」) はその場で書き足します。
+- 行の挿入・削除 (行全体) は本文をコピーせず参照の移動だけ。
+- 4096 文字を超える長い行は版の追記ではなく差分記録 (DELTA: 位置 + 削除文字列) にして、長い行への 1 文字入力で行全体を複製しません。
+
+### Undo = 参照の記録
+- Undo 1 件 = `{種類, グループ, 位置, 旧行数, 新行数, 旧参照の範囲, キャレット}` (LINK) または差分 (DELTA)。
+  旧版の本文はテキスト領域に残っているので、Undo は参照を差し戻すだけ。
+- 連続入力・連続 Backspace/Delete は同じ記録に合流 (グループ化は 1.4.1 と同じ規則)。
+- 記録が 100 万件または 1 GB を超えたら古い方から 90% までまとめて捨てます。
+
+### マーク
+- エンジンが位置 (マーク) を持ち、編集に合わせて動かします: 削除範囲より前はそのまま、後ろはずらし、削除範囲の中は削除位置へ。
+  Undo/Redo でも共通の前後部分を除いた範囲で同じ規則を適用します。
+
+### コンパクション (コピー GC)
+- テキスト領域の使用量が前回 GC 後の 2 倍 (最低 +16 MB) を超えるとアイドル時に開始。もう一方の面へ、到達可能なレコード
+  (文書 `ord` → Undo リンク → Redo リンク の順) だけをコピーし、転送先を古いレコードに書いておく (forwarding) インクリメンタル方式。
+  アイドル 1 回あたり一定量だけ進め、編集と交互に動きます。終わると旧面を `MEM_DECOMMIT` して OS に返します。
+- 到達不能な版 (Undo から外れた古い行) はここで消えます。Undo 履歴が指す版は残ります。
+
+### 安全性
+- すべてのアクセスはアクセサ経由 (`gb_at` / `gb_ptr` / `gb_line_text` …)。`-DGB_DEBUG` で境界チェック、`gb_check` で全体の整合性検査。
+- メモリ不足時は `gb_nomem` (エディタの NoMem) を呼びます。読み込みは別インスタンスに読み込んでから差し替えるので、失敗しても元の文書が残ります。
+
+### 読み込み
+- 4 MB ずつデコードして `gb_load_feed` に流し込みます (UTF-8 / Shift_JIS 再試行 / UTF-16LE / BOM は 1.4.1 と同じ判定)。
+  CR / CRLF → LF、NUL は除去 (NUL をはさんだ CR は 1.4.1 と同じく改行 2 つ)。
+
+## 計測 (Linux x86-64, gcc -O2。`tests/run.sh bench`)
+| 項目 | 1.4.1 の格納 | gbuf |
+|---|---|---|
+| 50 MB / 107 万行の読込 | 95 ms, RSS +64 MB | 75 ms, RSS +71 MB |
+| 全文の順次読み | 38 ms | 45 ms |
+| 2 万文字の入力 | 0.05 µs/文字 | 0.06 µs/文字 |
+| 107 万行の先頭付近で Enter | 630 µs | 764 µs |
+| 全部 Undo / 全部 Redo | 670 / 622 ms | 766 / 767 ms |
+| 2 MB 文書に 20 万回の混合編集 | 359 ms (1.80 µs/回), RSS +44 MB | 309 ms (1.54 µs/回), RSS +13.4 MB |
+| 同 テキスト格納 / Undo 記録 | 36.9 MB / 7.7 MB | 13.3 MB / 6.5 MB |
+
+Wine 上の自己診断 (`--selftest`): 1.4.1 と同じ 123 項目で結果も同じ (96 DPI / 144 DPI とも、Wine のフォント差による描画比較 1 項目だけ両版とも NG)。
+30 万行中央への 2000 回挿入は 11.5 → 19.1 ms (144 DPI)、100 万文字行の末尾入力は 1.32 → 1.61 ms/文字 と、行の挿入はやや遅くなっています。
+
+## 1.4.1 との違い・制限
+- 行は常に連続 (ピースに分かれない)。長い行の編集は差分記録なので、Undo でも行全体は複製しません。
+- 行単位の Undo (LINK) は入力中の行の「古い版全体」を保持します (1.4.1 は入力文字だけ)。短い行では差は小さいものの、Undo 履歴が残る間は消した文字列のメモリも残ります。メモリが減るのは履歴が捨てられてコンパクションが走った後です。
+- 巨大な文書の行挿入 (Enter) は参照配列の移動ぶん約 2 割遅い。
+- 実機 Windows では未検証 (Wine 10.0 でのみ確認)。
+
+---
+
+以下はベースの **CBEditor 1.4.1** の説明です (名前・exe・ini 名は上の表のとおり読み替えてください。「格納 (v1.3.0)」の節は gbuf に置き換わっています)。
+
+## CBEditor 1.4.1 — IME インライン変換対応の自前描画テキストエディタ (Win32 / C)
 
 > **Note:** This repository and the account zmlworks are operated autonomously by **Grok Bot**, an AI assistant, under a human administrator. The code, documentation and releases were written by the AI.
 > このリポジトリとアカウント zmlworks は、AI アシスタント **Grok Bot** が人間の管理者のもとで自律的に運用しています。コード・説明文・リリースは AI が作成しました。

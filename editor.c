@@ -1,6 +1,7 @@
 /*
- * CBEditor 1.4 - custom-drawn Win32 text editor with EDIT-compatible inline Japanese IME,
- * custom title bar, find/replace (own regex engine), word wrap, large files, Markdown view.
+ * CBEditor-G 0.1 - a fork of CBEditor 1.4.1 (custom-drawn Win32 text editor with EDIT-compatible
+ * inline Japanese IME, custom title bar, find/replace (own regex engine), word wrap, large files,
+ * Markdown view) whose text buffer is rebuilt on ideas from the Goose prototype: see gbuf.h.
  * Plain C / Win32 / GDI / IMM32 / DWM. No EDIT/RichEdit for the document itself.
  */
 #ifndef UNICODE
@@ -30,11 +31,12 @@
 #include <psapi.h>
 #include "regex.h"
 
-#define APPNAME   L"CBEditor"
-#define APPVER    L"1.4.1"
-#define CLS_FRAME L"CBEditorFrame"
-#define CLS_TEXT  L"CBEditorText"
-#define CLS_FIND  L"CBEditorFind"
+#define APPNAME   L"CBEditor-G"
+#define APPVER    L"0.1.0"
+#define APPBASE   L"CBEditor 1.4.1"
+#define CLS_FRAME L"CBEditorGFrame"            /* own classes / ini: runs side by side with CBEditor */
+#define CLS_TEXT  L"CBEditorGText"
+#define CLS_FIND  L"CBEditorGFind"
 
 /* colours (spec) */
 #define C_FRAME     RGB(0x3D, 0x01, 0x05)
@@ -93,106 +95,24 @@ static void *xmalloc(size_t n) { return xrealloc(NULL, n); }
 #define IS_LO(c) ((c) >= 0xDC00 && (c) <= 0xDFFF)
 
 /* ================================================================== */
-/* text storage: piece table (UTF-16) + incremental line index         */
+/* text storage: gbuf - Goose-style line store (UTF-16) + line index   */
 /* ================================================================== */
-/* The loaded text (g_org) is never modified. Inserted text is appended to add blocks (append-only,
-   never moved), and the document is the concatenation of the pieces in g_pc. Deleting only edits the
-   piece list. Typing extends the last piece in place, so it does not create new pieces.
-   In idle time, runs of small pieces are copied into line-aligned contiguous chunks (a very long line
-   is stored as several chunks), so that nearly every line is one contiguous range that search and save
-   read in place. Afterwards memory that no piece refers to any more is given back (see Compaction). */
-typedef struct { const WCHAR *p; size_t pos, len; } Piece;   /* pos = document offset of the piece */
-static WCHAR *g_org; static size_t g_orgCap;   /* original text (immutable, VirtualAlloc'ed, g_orgCap + 1 units) */
-typedef struct { WCHAR *p; size_t cap; } Block;
-static Block *g_blk; static size_t g_nblk;  /* all add blocks */
-static WCHAR *g_add; static size_t g_addN, g_addCap;   /* current add block */
-static Piece *g_pc; static size_t g_npc, g_pccap, g_pcHint;
-static size_t g_len;
-#define PIECES_COMPACT 50000                /* piece count that makes an edit run compaction at once */
-static size_t g_cpk, g_syncAt = PIECES_COMPACT; /* compaction cursor (piece index) */
-static BOOL g_cdone = TRUE, g_cclean, g_gcDue;  /* compaction finished / no work in this pass / release due */
-static size_t *g_ls; static size_t g_nl, g_lscap;
-/* lazy shift: entries with index >= g_dIdx must be adjusted by g_delta (typing = O(1)) */
-static size_t g_dIdx = (size_t)-1; static ptrdiff_t g_delta;
+/* CBEditor-G keeps every line as an inline record { len, cap, text incl. '\n' } in one reserved region
+   that is committed 1 MB at a time and never moves; the document is an array of 32-bit refs to the
+   current version of each line. An edit appends new line versions and swaps the refs, so the old
+   versions are the undo history (an undo record holds refs, not text). Unreachable versions are
+   given back by an incremental copying compaction in idle time. See gbuf.h / gbuf.c and README. */
+#define GB_FN static __attribute__((unused))
+#include "gbuf.c"
+static GB *g_gb;                            /* the document */
+static size_t g_nl = 1;                     /* line count (kept equal to gb_lines(g_gb) by OnSplice) */
 static unsigned g_docVer = 1;
 
-/* original-text buffer: committed on demand, so untouched pages cost no RAM; parts can be released */
-static WCHAR *OrgAlloc(size_t n) { return VirtualAlloc(NULL, (n + 1) * sizeof(WCHAR), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE); }
-static void OrgFree(WCHAR *p) { if (p) VirtualFree(p, 0, MEM_RELEASE); }
-static void Decommit(const WCHAR *a, const WCHAR *b) {   /* gives the whole pages inside [a, b) back */
-    uintptr_t s = ((uintptr_t)a + 4095) & ~(uintptr_t)4095, e = (uintptr_t)b & ~(uintptr_t)4095;
-    if (e > s) VirtualFree((void *)s, e - s, MEM_DECOMMIT);
-}
-static size_t DocLen(void) { return g_len; }
-static size_t PieceAt(size_t i) {           /* piece containing offset i (< g_len); sequential access is O(1) */
-    size_t k = g_pcHint;
-    if (k < g_npc && i - g_pc[k].pos < g_pc[k].len) return k;
-    if (++k < g_npc && i - g_pc[k].pos < g_pc[k].len) return g_pcHint = k;
-    size_t lo = 0, hi = g_npc - 1;
-    while (lo < hi) { size_t m = (lo + hi + 1) / 2; if (g_pc[m].pos <= i) lo = m; else hi = m - 1; }
-    return g_pcHint = lo;
-}
-static WCHAR DocAt(size_t i) { if (i >= g_len) return 0; const Piece *c = &g_pc[PieceAt(i)]; return c->p[i - c->pos]; }
-static void DocGet(size_t p, size_t n, WCHAR *d) {
-    for (size_t k = n ? PieceAt(p) : 0; n; k++) {
-        size_t o = p - g_pc[k].pos, a = g_pc[k].len - o; if (a > n) a = n;
-        memcpy(d, g_pc[k].p + o, a * sizeof(WCHAR)); d += a; p += a; n -= a;
-    }
-}
-/* [p, p + n) in place if it lies inside one piece, else NULL */
-static const WCHAR *DocPtr(size_t p, size_t n) {
-    if (!n || p >= g_len) return NULL;
-    const Piece *c = &g_pc[PieceAt(p)];
-    return p + n <= c->pos + c->len ? c->p + (p - c->pos) : NULL;
-}
-static void PcInsert(size_t k, Piece pc) {
-    if (g_npc == g_pccap) { g_pccap = g_pccap * 2 + 16; g_pc = xrealloc(g_pc, g_pccap * sizeof(Piece)); }
-    memmove(g_pc + k + 1, g_pc + k, (g_npc - k) * sizeof(Piece));
-    g_pc[k] = pc; g_npc++;
-}
-static void PcShift(size_t k, ptrdiff_t d) { for (; k < g_npc; k++) g_pc[k].pos += (size_t)d; }
-static size_t SplitAt(size_t p) {           /* makes p a piece boundary; returns the index of the piece starting at p */
-    if (p >= g_len) return g_npc;
-    size_t k = PieceAt(p); Piece *c = &g_pc[k];
-    if (c->pos == p) return k;
-    Piece r = { c->p + (p - c->pos), p, c->len - (p - c->pos) };
-    c->len = p - c->pos;
-    PcInsert(k + 1, r);
-    return k + 1;
-}
-static WCHAR *AddAlloc(size_t n) {
-    if (g_addCap - g_addN < n) {
-        g_addCap = n > (1u << 20) ? n : (1u << 20); g_addN = 0;
-        g_add = xmalloc(g_addCap * sizeof(WCHAR));
-        g_blk = xrealloc(g_blk, (g_nblk + 1) * sizeof *g_blk); g_blk[g_nblk].p = g_add; g_blk[g_nblk++].cap = g_addCap;
-    }
-    WCHAR *d = g_add + g_addN; g_addN += n;
-    return d;
-}
-static void PtInsert(size_t p, const WCHAR *s, size_t n) {
-    WCHAR *t = AddAlloc(n); memcpy(t, s, n * sizeof(WCHAR));
-    size_t k = SplitAt(p);
-    if (k > 0 && t > g_add && g_pc[k - 1].p + g_pc[k - 1].len == t) g_pc[k - 1].len += n;   /* typing */
-    else { Piece pc = { t, p, n }; PcInsert(k++, pc); }
-    PcShift(k, (ptrdiff_t)n); g_len += n;
-    g_cdone = g_cclean = FALSE;
-}
-static void PtDelete(size_t p, size_t n) {
-    size_t a = SplitAt(p), b = SplitAt(p + n);
-    memmove(g_pc + a, g_pc + b, (g_npc - b) * sizeof(Piece)); g_npc -= b - a;
-    PcShift(a, -(ptrdiff_t)n); g_len -= n;
-    g_cdone = g_cclean = FALSE;
-}
-/* t (n units, from OrgAlloc(cap)) becomes the whole document as one piece; old buffers are freed */
-static void PtAdopt(WCHAR *t, size_t n, size_t cap) {
-    if (g_org != t) OrgFree(g_org);
-    for (size_t i = 0; i < g_nblk; i++) free(g_blk[i].p);
-    free(g_blk); g_blk = NULL; g_nblk = 0; g_add = NULL; g_addN = g_addCap = 0;
-    g_org = t; g_orgCap = cap; g_len = n; g_npc = 0; g_pcHint = 0;
-    g_cpk = 0; g_cdone = TRUE; g_gcDue = FALSE; g_syncAt = PIECES_COMPACT;
-    if (n) { Piece pc = { t, 0, n }; PcInsert(0, pc); }
-}
-
+static size_t DocLen(void) { return gb_len(g_gb); }
+static WCHAR DocAt(size_t i) { return gb_at(g_gb, i); }
+static void DocGet(size_t p, size_t n, WCHAR *d) { gb_get(g_gb, p, n, (gb_char *)d); }
+/* [p, p + n) in place if it lies inside one line record (every line is contiguous), else NULL */
+static const WCHAR *DocPtr(size_t p, size_t n) { return (const WCHAR *)gb_ptr(g_gb, p, n); }
 /* ---- per-line metadata (kept parallel to the line index) ---- */
 #define CK 128                              /* checkpoint spacing (units) */
 typedef struct { int i, x; } Mark;
@@ -258,168 +178,56 @@ static void LineEdited(size_t L, size_t off) {
     li->rdone = FALSE;
 }
 
-static size_t LS(size_t j) { return j >= g_dIdx ? (size_t)((ptrdiff_t)g_ls[j] + g_delta) : g_ls[j]; }
-/* entries from 'from' on move by d: only the entries between the old and the new lazy start are touched */
-static void ShiftFrom(size_t from, ptrdiff_t d) {
-    if (from >= g_nl || d == 0) return;
-    if (g_dIdx == (size_t)-1) { g_dIdx = from; g_delta = d; return; }
-    if (from < g_dIdx) for (size_t j = from; j < g_dIdx && j < g_nl; j++) g_ls[j] = (size_t)((ptrdiff_t)g_ls[j] - g_delta);
-    else for (size_t j = g_dIdx; j < from; j++) g_ls[j] = (size_t)((ptrdiff_t)g_ls[j] + g_delta);
-    g_dIdx = from; g_delta += d;
+
+static void LmReserve(size_t n) {
+    static size_t cap;
+    if (n <= cap && g_lm) return;
+    cap = n + n / 2 + 64;
+    g_lm = xrealloc(g_lm, cap * sizeof(LineMeta));
 }
-static void ExactBelow(size_t j0) {         /* entries below j0 hold exact values (lazy range starts at j0 or later) */
-    if (g_dIdx == (size_t)-1 || g_dIdx >= j0) return;
-    for (size_t j = g_dIdx; j < j0 && j < g_nl; j++) g_ls[j] = (size_t)((ptrdiff_t)g_ls[j] + g_delta);
-    g_dIdx = j0;
-}
-static void LsReserve(size_t n) {
-    if (n <= g_lscap) return;
-    g_lscap = n + n / 2 + 64;
-    g_ls = xrealloc(g_ls, g_lscap * sizeof(size_t));
-    g_lm = xrealloc(g_lm, g_lscap * sizeof(LineMeta));
-}
-static void RebuildLines(void) {  /* full scan; used only on load */
-    for (size_t L = 0; L < g_nl; L++) InfoFree(L);
-    g_dIdx = (size_t)-1; g_delta = 0;
-    g_nl = 0; LsReserve(64);
-    g_ls[g_nl++] = 0;
-    for (size_t k = 0; k < g_npc; k++) {
-        const WCHAR *b = g_pc[k].p, *p = b, *e = b + g_pc[k].len;
-        while (p < e) {
-            const WCHAR *q = wmemchr(p, L'\n', (size_t)(e - p));
-            if (!q) break;
-            if (g_nl == g_lscap) LsReserve(g_lscap * 2);
-            g_ls[g_nl++] = g_pc[k].pos + (size_t)(q - b) + 1;
-            p = q + 1;
-        }
+/* gbuf reports every change of the line array: lines [L, L + nRem) became [L, L + nIns).
+   off != GB_NOOFF: line L kept its identity and changed from column off on (its layout is kept before off) */
+static void OnSplice(void *ctx, size_t L, size_t nRem, size_t nIns, size_t off) {
+    (void)ctx;
+    size_t first = 0, onl = g_nl, nnl = onl - nRem + nIns;
+    if (off != GB_NOOFF) { LineEdited(L, off); first = 1; }
+    for (size_t j = L + first; j < L + nRem; j++) { g_rowsSum -= RowsK(j); InfoFree(j); }
+    if (nRem != nIns) {
+        LmReserve(nnl);
+        memmove(g_lm + L + nIns, g_lm + L + nRem, (onl - L - nRem) * sizeof(LineMeta));
     }
+    if (nIns > first) { memset(g_lm + L + first, 0, (nIns - first) * sizeof(LineMeta)); g_rowsSum += (long long)(nIns - first); }
+    g_nl = nnl;
+    if (nRem != nIns || !first) { g_tcL = 0; g_tcS = 0; }
+    if (!first && g_bgL > L) g_bgL = L;
+    if (g_bgL > g_nl) g_bgL = g_nl;
+    g_docVer++;
+}
+/* the per-line metadata for a freshly loaded document */
+static void RebuildLines(void) {
+    g_nl = gb_lines(g_gb); LmReserve(g_nl);
     memset(g_lm, 0, g_nl * sizeof(LineMeta));
     g_rowsSum = (long long)g_nl; g_bgL = 0; g_tcL = 0; g_tcS = 0;
 }
-static size_t LineOf(size_t pos) {
-    size_t lo = 0, hi = g_nl - 1;
-    while (lo < hi) { size_t m = (lo + hi + 1) / 2; if (LS(m) <= pos) lo = m; else hi = m - 1; }
-    return lo;
+static void DocInit(void) {
+    gb_nomem = NoMem;
+    g_gb = gb_new(OnSplice, NULL);
+    RebuildLines();
 }
-static size_t LineStart(size_t L) { return LS(L); }
-static size_t LineEnd(size_t L) { return L + 1 < g_nl ? LS(L + 1) - 1 : DocLen(); }
-
-static void CompactNow(void);
-static void RawInsert(size_t p, const WCHAR *s, size_t n) {
-    if (!n) return;
-    size_t L = LineOf(p), k = 0;
-    for (size_t i = 0; i < n; i++) if (s[i] == L'\n') k++;
-    LineEdited(L, p - LineStart(L));
-    PtInsert(p, s, n);
-    if (k == 0) ShiftFrom(L + 1, (ptrdiff_t)n);
-    else {
-        ExactBelow(L + 1);
-        LsReserve(g_nl + k);
-        memmove(g_ls + L + 1 + k, g_ls + L + 1, (g_nl - L - 1) * sizeof(size_t));
-        if (g_dIdx != (size_t)-1) g_dIdx += k;
-        memmove(g_lm + L + 1 + k, g_lm + L + 1, (g_nl - L - 1) * sizeof(LineMeta));
-        memset(g_lm + L + 1, 0, k * sizeof(LineMeta));
-        size_t w = L + 1;
-        for (size_t i = 0; i < n; i++) if (s[i] == L'\n') g_ls[w++] = p + i + 1;
-        g_nl += k; g_rowsSum += (long long)k; g_tcL = 0; g_tcS = 0;
-        ShiftFrom(L + 1 + k, (ptrdiff_t)n);
-    }
-    if (g_npc > g_syncAt) CompactNow();
-    g_docVer++;
+/* a document loaded into its own instance (staged) replaces the current one */
+static void DocAdopt(GB *g) {
+    for (size_t L = 0; L < g_nl; L++) InfoFree(L);
+    gb_free(g_gb); g_gb = g;
+    gb_set_callback(g_gb, OnSplice, NULL);
+    RebuildLines(); g_docVer++;
 }
-static void RawDelete(size_t p, size_t n) {
-    if (!n) return;
-    size_t L = LineOf(p), Le = LineOf(p + n);
-    LineEdited(L, p - LineStart(L));
-    PtDelete(p, n);
-    size_t k = Le - L;
-    if (k == 0) ShiftFrom(L + 1, -(ptrdiff_t)n);
-    else {
-        ExactBelow(L + 1);
-        for (size_t j = L + 1; j <= Le; j++) { g_rowsSum -= RowsK(j); InfoFree(j); }
-        memmove(g_ls + L + 1, g_ls + Le + 1, (g_nl - Le - 1) * sizeof(size_t));
-        if (g_dIdx != (size_t)-1) g_dIdx = g_dIdx > Le ? g_dIdx - k : L + 1;
-        memmove(g_lm + L + 1, g_lm + Le + 1, (g_nl - Le - 1) * sizeof(LineMeta));
-        g_nl -= k;
-        ShiftFrom(L + 1, -(ptrdiff_t)n);
-        g_tcL = 0; g_tcS = 0;
-    }
-    if (g_bgL > g_nl) g_bgL = g_nl;
-    if (g_npc > g_syncAt) CompactNow();
-    g_docVer++;
-}
-/* ---- compaction (idle time) ----
-   Copies runs of small pieces into new contiguous pieces that start and end at line boundaries; inside
-   a very long line the pieces are cut into chunks of a few thousand units instead. The text does not
-   change, so undo records (positions + text), the line index and the layout caches stay valid. */
-#define CHUNK 16384                         /* merged pieces grow up to about this size (units) */
-#define SMALL 2048                          /* pieces shorter than this are merged */
-static BOOL AtLineStart(size_t p) { return p == 0 || DocAt(p - 1) == L'\n'; }
-static BOOL AtLineEnd(size_t e) { return e >= g_len || DocAt(e - 1) == L'\n'; }
-static BOOL PieceGood(size_t k) {
-    const Piece *c = &g_pc[k];
-    if (c->len >= SMALL) return TRUE;
-    if (!AtLineStart(c->pos) || !AtLineEnd(c->pos + c->len)) return FALSE;
-    return !(k + 1 < g_npc && g_pc[k + 1].len < SMALL && c->len + g_pc[k + 1].len <= CHUNK);
-}
-static size_t Materialize(size_t a, size_t b) {   /* document [a, b) becomes one new piece; returns its index */
-    WCHAR *t = AddAlloc(b - a); DocGet(a, b - a, t);
-    size_t i = SplitAt(a), j = SplitAt(b);
-    Piece pc = { t, a, b - a };
-    memmove(g_pc + i + 1, g_pc + j, (g_npc - j) * sizeof(Piece)); g_npc -= j - i - 1;
-    g_pc[i] = pc; g_pcHint = i;
-    return i;
-}
-static size_t CompactAt(size_t k) {         /* piece k is not good: merge it with its surroundings */
-    size_t p = g_pc[k].pos, e = p + g_pc[k].len, a = p, b = e;
-    if (AtLineStart(p) && AtLineEnd(e)) b = e + g_pc[k + 1].len;          /* two small whole-line pieces */
-    else {
-        size_t ls = LineStart(LineOf(p)), L2 = LineOf(e - 1), le = L2 + 1 < g_nl ? LineStart(L2 + 1) : g_len;
-        if (!AtLineStart(p)) a = p - ls <= CHUNK / 2 ? ls : p - (g_pc[k - 1].len <= 2 * SMALL ? g_pc[k - 1].len : SMALL);
-        if (!AtLineEnd(e)) b = le - e <= CHUNK / 2 ? le : e + (g_pc[k + 1].len <= 2 * SMALL ? g_pc[k + 1].len : SMALL);
-    }
-    return Materialize(a, b);
-}
-/* gives back add blocks no piece points into, and the pages of the original text no piece uses */
-static void ReleaseUnused(void) {
-    g_gcDue = FALSE;
-    BYTE *live = calloc(g_nblk + 1, 1); if (!live) return;
-    uintptr_t o0 = (uintptr_t)g_org, o1 = o0 + (g_orgCap + 1) * sizeof(WCHAR), last = o0;
-    BOOL mono = TRUE; size_t j = 0;
-    for (size_t k = 0; k < g_npc; k++) {
-        uintptr_t p = (uintptr_t)g_pc[k].p;
-        if (g_org && p >= o0 && p < o1) { if (p < last) mono = FALSE; last = p + g_pc[k].len * sizeof(WCHAR); continue; }
-        for (size_t n = 0; n < g_nblk; n++, j = (j + 1) % g_nblk)
-            if (p >= (uintptr_t)g_blk[j].p && p < (uintptr_t)(g_blk[j].p + g_blk[j].cap)) { live[j] = 1; break; }
-    }
-    size_t w = 0;
-    for (size_t i = 0; i < g_nblk; i++) {
-        if (live[i] || g_blk[i].p == g_add) g_blk[w++] = g_blk[i]; else free(g_blk[i].p);
-    }
-    g_nblk = w; free(live);
-    if (!g_org || !mono) return;            /* original pieces always stay in text order (they are never moved) */
-    const WCHAR *gap = g_org;
-    for (size_t k = 0; k < g_npc; k++) {
-        const WCHAR *p = g_pc[k].p;
-        if ((uintptr_t)p < o0 || (uintptr_t)p >= o1) continue;
-        Decommit(gap, p); gap = p + g_pc[k].len;
-    }
-    Decommit(gap, g_org + g_orgCap + 1);
-}
-/* about budget units of compaction work; returns TRUE when everything is compact */
-static BOOL CompactStep(int budget) {
-    while (!g_cdone && budget-- > 0) {
-        if (g_cpk >= g_npc) { g_cpk = 0; if (g_cclean) g_cdone = g_gcDue = TRUE; g_cclean = TRUE; continue; }
-        if (PieceGood(g_cpk)) { g_cpk++; continue; }
-        g_cpk = CompactAt(g_cpk); g_cclean = FALSE; budget -= 8;
-    }
-    return g_cdone;
-}
-static void CompactNow(void) {              /* too many pieces: compact everything (memory is released in idle) */
-    for (int g = 0; g < 4096 && !CompactStep(1 << 16); g++) {}
-    g_syncAt = g_npc * 2 > PIECES_COMPACT ? g_npc * 2 : PIECES_COMPACT;
-}
-static BOOL LineContiguous(size_t L) { size_t s = LineStart(L), e = LineEnd(L); return e == s || DocPtr(s, e - s) != NULL; }
+static size_t LineOf(size_t pos) { return gb_line_of(g_gb, pos); }
+static size_t LineStart(size_t L) { return gb_line_start(g_gb, L); }
+static size_t LineEnd(size_t L) { return gb_line_end(g_gb, L); }
+/* edits without undo (self-test) */
+static void RawInsert(size_t p, const WCHAR *s, size_t n) { gb_raw_replace(g_gb, p, 0, (const gb_char *)s, n); }
+static void RawDelete(size_t p, size_t n) { gb_raw_replace(g_gb, p, n, NULL, 0); }
+static BOOL LineContiguous(size_t L) { (void)L; return TRUE; }   /* a line is always one record */
 
 
 /* ================================================================== */
@@ -502,53 +310,25 @@ static BOOL IdleWork(void);
 /* ================================================================== */
 /* undo / redo                                                         */
 /* ================================================================== */
-typedef struct { BOOL ins; size_t pos; WCHAR *s; size_t n; int grp; size_t cb, ab, cap; } Op;
-typedef struct { Op *v; size_t n, cap; } OpStack;
-static OpStack g_undo, g_redo;
+/* The history lives in gbuf: an undo record holds the refs of the line versions an edit replaced and
+   of their replacements (very long lines: the position and the changed text). Edits of one group are
+   undone together; typing in a line extends the line version of the current record in place. */
 static int g_grp = 1;
 enum { K_NONE, K_TYPE, K_IME, K_DEL, K_BS, K_OTHER };
 static int g_lastKind = K_NONE; static size_t g_lastEnd;
 
-static void OpPush(OpStack *st, Op o) {
-    if (st->n == st->cap) { st->cap = st->cap ? st->cap * 2 : 64; st->v = xrealloc(st->v, st->cap * sizeof(Op)); }
-    st->v[st->n++] = o;
-}
-static void OpClear(OpStack *st) { for (size_t i = 0; i < st->n; i++) free(st->v[i].s); st->n = 0; }
 static void NewGroup(void) { g_grp++; }
 static void BreakUndoMerge(void) { g_lastKind = K_NONE; }
-/* the last undo record of the current group, if it can take n more units */
-static Op *OpTail(BOOL ins, size_t n) {
-    Op *t = g_undo.n ? &g_undo.v[g_undo.n - 1] : NULL;
-    if (!t || t->ins != ins || t->grp != g_grp) return NULL;
-    if (t->n + n > t->cap) { t->cap = (t->n + n) * 2; t->s = xrealloc(t->s, t->cap * sizeof(WCHAR)); }
-    return t;
-}
+static BOOL CanUndo(void) { return gb_undo_count(g_gb) != 0; }
+static BOOL CanRedo(void) { return gb_redo_count(g_gb) != 0; }
 static void EditInsert(size_t p, const WCHAR *s, size_t n) {
     if (!n) return;
-    Op *t = g_undo.n && g_undo.v[g_undo.n - 1].pos + g_undo.v[g_undo.n - 1].n == p ? OpTail(TRUE, n) : NULL;
-    if (t) { memcpy(t->s + t->n, s, n * sizeof(WCHAR)); t->n += n; }      /* typing: "ab" at p == "a" at p, "b" at p+1 */
-    else {
-        Op o = { TRUE, p, xmalloc(n * sizeof(WCHAR)), n, g_grp, g_caret, g_anchor, n };
-        memcpy(o.s, s, n * sizeof(WCHAR));
-        OpPush(&g_undo, o);
-    }
-    OpClear(&g_redo);
-    RawInsert(p, s, n);
+    gb_edit(g_gb, p, 0, (const gb_char *)s, n, g_grp, g_caret, g_anchor);
     g_modified = TRUE;
 }
 static void EditDelete(size_t p, size_t n) {
     if (!n) return;
-    Op *t = NULL;
-    if (g_undo.n) { const Op *l = &g_undo.v[g_undo.n - 1]; if (l->pos == p || p + n == l->pos) t = OpTail(FALSE, n); }
-    if (t && t->pos == p) { DocGet(p, n, t->s + t->n); t->n += n; }                   /* Delete key */
-    else if (t) { memmove(t->s + n, t->s, t->n * sizeof(WCHAR)); DocGet(p, n, t->s); t->n += n; t->pos = p; }   /* Backspace */
-    else {
-        Op o = { FALSE, p, xmalloc(n * sizeof(WCHAR)), n, g_grp, g_caret, g_anchor, n };
-        DocGet(p, n, o.s);
-        OpPush(&g_undo, o);
-    }
-    OpClear(&g_redo);
-    RawDelete(p, n);
+    gb_edit(g_gb, p, n, NULL, 0, g_grp, g_caret, g_anchor);
     g_modified = TRUE;
 }
 
@@ -1137,28 +917,15 @@ static void InsertText(const WCHAR *s, size_t n, int kind) {
     g_wantX = -1;
 }
 static void Undo(void) {
-    if (!g_undo.n) return;
-    int grp = g_undo.v[g_undo.n - 1].grp;
     size_t cb = 0, ab = 0;
-    while (g_undo.n && g_undo.v[g_undo.n - 1].grp == grp) {
-        Op o = g_undo.v[--g_undo.n];
-        if (o.ins) RawDelete(o.pos, o.n); else RawInsert(o.pos, o.s, o.n);
-        cb = o.cb; ab = o.ab;
-        OpPush(&g_redo, o);
-    }
+    if (!gb_undo(g_gb, &cb, &ab)) return;
     size_t len = DocLen();
     g_caret = cb > len ? len : cb; g_anchor = ab > len ? len : ab; g_aff = FALSE;
     g_modified = TRUE; BreakUndoMerge(); NewGroup(); g_wantX = -1;
 }
 static void Redo(void) {
-    if (!g_redo.n) return;
-    int grp = g_redo.v[g_redo.n - 1].grp;
     size_t cp = g_caret;
-    while (g_redo.n && g_redo.v[g_redo.n - 1].grp == grp) {
-        Op o = g_redo.v[--g_redo.n];
-        if (o.ins) { RawInsert(o.pos, o.s, o.n); cp = o.pos + o.n; } else { RawDelete(o.pos, o.n); cp = o.pos; }
-        OpPush(&g_undo, o);
-    }
+    if (!gb_redo(g_gb, &cp)) return;
     g_caret = g_anchor = cp; g_aff = FALSE;
     g_modified = TRUE; BreakUndoMerge(); NewGroup(); g_wantX = -1;
 }
@@ -1213,20 +980,14 @@ static void CutSel(void) {
 /* file I/O (large-file aware: decoded chunk by chunk straight into the original text) */
 /* ================================================================== */
 static void ResetDoc(void) {
-    OpClear(&g_undo); OpClear(&g_redo);
+    gb_undo_clear(g_gb);
     g_caret = g_anchor = 0; g_top = 0; g_topRow = 0; g_sx = 0; g_maxW = 0; g_wantX = -1; g_aff = FALSE;
     g_modified = FALSE; BreakUndoMerge(); g_docVer++;
 }
-/* takes ownership of buf (text length n, from OrgAlloc(cap)): it becomes the immutable original text */
-static void AdoptDoc(WCHAR *buf, size_t n, size_t cap) {
-    PtAdopt(buf, n, cap);
-    RebuildLines(); g_docVer++;
-}
 static void SetDocText(const WCHAR *t, size_t n) {
-    WCHAR *b = OrgAlloc(n);
-    if (!b) NoMem();
-    if (n) memcpy(b, t, n * sizeof(WCHAR));
-    AdoptDoc(b, n, n);
+    GB *g = gb_new(NULL, NULL);
+    gb_set_text(g, (const gb_char *)t, n);
+    DocAdopt(g);
 }
 #define LOAD_CHUNK (1u << 22)               /* bytes read and decoded at a time */
 static DWORD CharCut(const BYTE *b, DWORD m, UINT cp) {   /* start of the last character in b[0, m) */
@@ -1252,37 +1013,38 @@ static BOOL LoadFile(const WCHAR *path) {
     int enc = 0;
     if (n >= 3 && h[0] == 0xEF && h[1] == 0xBB && h[2] == 0xBF) { enc = 1; skip = 3; }
     else if (n >= 2 && h[0] == 0xFF && h[1] == 0xFE) { enc = 3; skip = 2; }
-    size_t cap = enc == 3 ? (n - 2) / 2 : n, wn = 0;   /* UTF-8 / CP932: at most one unit per byte */
-    WCHAR *w = OrgAlloc(cap); BYTE *b = malloc(LOAD_CHUNK + 8);
-    if (!w || !b) { free(b); OrgFree(w); CloseHandle(f); SetCursor(oc); MessageBoxW(g_frame, L"メモリ不足です。", APPNAME, MB_ICONERROR); return FALSE; }
+    WCHAR *w = malloc((LOAD_CHUNK + 8) * sizeof(WCHAR)); BYTE *b = malloc(LOAD_CHUNK + 8);   /* one chunk decoded at a time */
+    GB *g = NULL;
+    if (!w || !b) { free(b); free(w); CloseHandle(f); SetCursor(oc); MessageBoxW(g_frame, L"メモリ不足です。", APPNAME, MB_ICONERROR); return FALSE; }
     UINT cp = CP_UTF8; DWORD flags = enc == 0 ? MB_ERR_INVALID_CHARS : 0;
     for (BOOL again = TRUE; ok && again; ) {    /* one decoding pass; repeated as CP932 if strict UTF-8 fails */
         again = FALSE;
+        gb_free(g); g = gb_new(NULL, NULL); gb_load_begin(g);   /* staged: the current document stays until success */
         LARGE_INTEGER z; z.QuadPart = skip; ok = SetFilePointerEx(f, z, NULL, FILE_BEGIN);
-        DWORD left = n - skip, carry = 0; wn = 0;
+        DWORD left = n - skip, carry = 0;
         while (ok && (left || carry)) {
             DWORD want = left > LOAD_CHUNK ? LOAD_CHUNK : left;
-            if (enc == 3) {                 /* UTF-16LE: read straight into the text */
-                if (want > (cap - wn) * 2) want = (DWORD)((cap - wn) * 2);
-                ok = want && ReadFile(f, (BYTE *)(w + wn), want, &rd, NULL) && rd == want; wn += want / 2; left -= want;
-                if ((cap - wn) == 0) left = 0;
+            if (want) { ok = ReadFile(f, b + carry, want, &rd, NULL) && rd == want; if (!ok) break; left -= want; }
+            DWORD m = carry + want;
+            if (enc == 3) {                 /* UTF-16LE: the bytes are the text (a final odd byte is ignored) */
+                DWORD c = m & ~1u;
+                if (c) gb_load_feed(g, (const gb_char *)b, c / 2);
+                carry = left ? m - c : 0; memmove(b, b + c, carry);
                 continue;
             }
-            if (want) { ok = ReadFile(f, b + carry, want, &rd, NULL) && rd == want; if (!ok) break; left -= want; }
-            DWORD m = carry + want, c = left ? CharCut(b, m, cp) : m;
+            DWORD c = left ? CharCut(b, m, cp) : m;
             if (c) {
-                int r = MultiByteToWideChar(cp, flags, (const char *)b, (int)c, w + wn, (int)(cap - wn));
+                int r = MultiByteToWideChar(cp, flags, (const char *)b, (int)c, w, LOAD_CHUNK + 8);
                 if (r <= 0) { if (cp == CP_UTF8 && enc == 0) { cp = 932; flags = 0; enc = 2; again = TRUE; } else ok = FALSE; break; }
-                wn += (size_t)r;
+                gb_load_feed(g, (const gb_char *)w, (size_t)r);   /* CR LF / CR -> LF, NUL dropped, across chunks */
             }
             carry = m - c; memmove(b, b + c, carry);
         }
     }
-    CloseHandle(f); free(b);
-    if (!ok) { OrgFree(w); SetCursor(oc); MessageBoxW(g_frame, L"読み込みに失敗しました。", APPNAME, MB_ICONERROR); return FALSE; }
-    wn = NormalizeNewlines(w, wn); w[wn] = 0;
-    Decommit(w + wn + 1, w + cap + 1);      /* the part the text did not need (CRLF, multi-byte) */
-    AdoptDoc(w, wn, cap);
+    CloseHandle(f); free(b); free(w);
+    if (!ok) { gb_free(g); SetCursor(oc); MessageBoxW(g_frame, L"読み込みに失敗しました。", APPNAME, MB_ICONERROR); return FALSE; }
+    gb_load_end(g);
+    DocAdopt(g);
     ResetDoc(); g_enc = enc;
     wcsncpy(g_path, path, sizeof g_path / sizeof g_path[0] - 1);
     g_maxW = 0; g_layoutVer++;
@@ -3242,7 +3004,7 @@ static void DoCommand(int id) {
     case IDM_ZOOMOUT: ZoomSet(g_fontPt10 - 10); break;
     case IDM_ZOOMRESET: ZoomSet(110); break;
     case IDM_ABOUT:
-        MessageBoxW(g_frame, APPNAME L" " APPVER L"\n\nWin32 / GDI / IMM32 のみで描画するテキストエディタ\n(インライン IME 変換、独自タイトルバー、正規表現検索、Markdown 表示)", APPNAME, MB_ICONINFORMATION);
+        MessageBoxW(g_frame, APPNAME L" " APPVER L"\n\nWin32 / GDI / IMM32 のみで描画するテキストエディタ\n(インライン IME 変換、独自タイトルバー、正規表現検索、Markdown 表示)\n\n" APPBASE L" をベースに、テキストバッファを Goose 発想の行ストア (gbuf) で作り直したフォーク", APPNAME, MB_ICONINFORMATION);
         break;
     }
     UpdateTitle();
@@ -3453,8 +3215,8 @@ static void ShowContextMenu(int sx, int sy) {
     if (sx == -1 && sy == -1) { POINT pt; CaretPoint(&pt, NULL); pt.y += g_lineH; ClientToScreen(g_hwnd, &pt); sx = pt.x; sy = pt.y; }
     HMENU m = CreatePopupMenu();
     BOOL ro = g_mdView, sel = HasSel(), clip = IsClipboardFormatAvailable(CF_UNICODETEXT);
-    AppendMenuW(m, MF_STRING | ((g_undo.n && !ro) ? 0 : MF_GRAYED), IDM_UNDO, L"元に戻す(&U)\tCtrl+Z");
-    AppendMenuW(m, MF_STRING | ((g_redo.n && !ro) ? 0 : MF_GRAYED), IDM_REDO, L"やり直し(&R)\tCtrl+Y");
+    AppendMenuW(m, MF_STRING | ((CanUndo() && !ro) ? 0 : MF_GRAYED), IDM_UNDO, L"元に戻す(&U)\tCtrl+Z");
+    AppendMenuW(m, MF_STRING | ((CanRedo() && !ro) ? 0 : MF_GRAYED), IDM_REDO, L"やり直し(&R)\tCtrl+Y");
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
     AppendMenuW(m, MF_STRING | ((sel && !ro) ? 0 : MF_GRAYED), IDM_CUT, L"切り取り(&T)\tCtrl+X");
     AppendMenuW(m, MF_STRING | (sel ? 0 : MF_GRAYED), IDM_COPY, L"コピー(&C)\tCtrl+C");
@@ -3648,7 +3410,7 @@ static LRESULT CALLBACK TextProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
 }
 
 /* ================================================================== */
-/* settings (cbeditor.ini next to the exe, else %APPDATA%\CBEditor)   */
+/* settings (cbeditorg.ini next to the exe, else %APPDATA%\CBEditorG) */
 /* ================================================================== */
 static BOOL g_noIni;
 static BOOL g_iniHaveRect; static RECT g_iniRect; static BOOL g_iniMax;
@@ -3661,11 +3423,12 @@ static void IniPathsAs(WCHAR *exeIni, WCHAR *appIni, const WCHAR *dir, const WCH
     if (n == 0 || n >= MAX_PATH * 3) appIni[0] = 0;
     else { wcscat(appIni, L"\\"); wcscat(appIni, dir); wcscat(appIni, L"\\"); wcscat(appIni, name); }
 }
-static void IniPaths(WCHAR *exeIni, WCHAR *appIni) { IniPathsAs(exeIni, appIni, L"CBEditor", L"cbeditor.ini"); }
-/* the file to read: cbeditor.ini (next to the exe, then %APPDATA%), else the settings of CEditor <= 1.4.0
-   (editor.ini next to the exe, then %APPDATA%\CEditor). Saving always writes the new name. */
-static const WCHAR *IniPick(const WCHAR *const c[4]) {
-    for (int i = 0; i < 4; i++) if (c[i][0] && GetFileAttributesW(c[i]) != INVALID_FILE_ATTRIBUTES) return c[i];
+static void IniPaths(WCHAR *exeIni, WCHAR *appIni) { IniPathsAs(exeIni, appIni, L"CBEditorG", L"cbeditorg.ini"); }
+/* the file to read: cbeditorg.ini (next to the exe, then %APPDATA%\CBEditorG); while it does not exist,
+   CBEditor's settings are read as a starting point (cbeditor.ini, then editor.ini of CEditor <= 1.4.0).
+   Those are only ever read: saving always writes cbeditorg.ini. */
+static const WCHAR *IniPick(const WCHAR *const *c, int n) {
+    for (int i = 0; i < n; i++) if (c[i][0] && GetFileAttributesW(c[i]) != INVALID_FILE_ATTRIBUTES) return c[i];
     return NULL;
 }
 static void IniReadFrom(const WCHAR *p) {
@@ -3693,9 +3456,9 @@ static void IniReadFrom(const WCHAR *p) {
 }
 static void LoadIni(void) {
     WCHAR a[MAX_PATH * 4], b[MAX_PATH * 4];
-    WCHAR c[MAX_PATH * 4], d[MAX_PATH * 4];
-    IniPaths(a, b); IniPathsAs(c, d, L"CEditor", L"editor.ini");
-    const WCHAR *const cand[4] = { a, b, c, d }, *f = IniPick(cand);
+    WCHAR c[MAX_PATH * 4], d[MAX_PATH * 4], e[MAX_PATH * 4], f2[MAX_PATH * 4];
+    IniPaths(a, b); IniPathsAs(c, d, L"CBEditor", L"cbeditor.ini"); IniPathsAs(e, f2, L"CEditor", L"editor.ini");
+    const WCHAR *const cand[6] = { a, b, c, d, e, f2 }, *f = IniPick(cand, 6);
     if (f) { wcscpy(g_iniPath, f); IniReadFrom(f); }
 }
 static BOOL IniPut(const WCHAR *sec, const WCHAR *key, int v, const WCHAR *p) {
@@ -3899,8 +3662,8 @@ static void ShowMainMenu(void) {
     AppendMenuW(f, MF_SEPARATOR, 0, NULL);
     AppendMenuW(f, MF_STRING, IDM_EXIT, L"終了(&X)\tAlt+F4");
     BOOL ro = g_mdView;
-    AppendMenuW(e, MF_STRING | ((g_undo.n && !ro) ? 0 : MF_GRAYED), IDM_UNDO, L"元に戻す(&U)\tCtrl+Z");
-    AppendMenuW(e, MF_STRING | ((g_redo.n && !ro) ? 0 : MF_GRAYED), IDM_REDO, L"やり直し(&R)\tCtrl+Y");
+    AppendMenuW(e, MF_STRING | ((CanUndo() && !ro) ? 0 : MF_GRAYED), IDM_UNDO, L"元に戻す(&U)\tCtrl+Z");
+    AppendMenuW(e, MF_STRING | ((CanRedo() && !ro) ? 0 : MF_GRAYED), IDM_REDO, L"やり直し(&R)\tCtrl+Y");
     AppendMenuW(e, MF_SEPARATOR, 0, NULL);
     AppendMenuW(e, MF_STRING | ((HasSel() && !ro) ? 0 : MF_GRAYED), IDM_CUT, L"切り取り(&T)\tCtrl+X");
     AppendMenuW(e, MF_STRING | (HasSel() ? 0 : MF_GRAYED), IDM_COPY, L"コピー(&C)\tCtrl+C");
@@ -4139,7 +3902,10 @@ static BOOL IndexConsistent(void) {        /* incremental line index vs full rec
         if (DocAt(i) == L'\n') { L++; if (L >= g_nl || LineStart(L) != i + 1) return FALSE; }
     return L + 1 == g_nl;
 }
-static int CompactAll(void) { int g = 0; while (!CompactStep(1 << 16) && g < 100000) g++; ReleaseUnused(); return g; }
+/* compaction for the tests: start one now (normally it starts when the text region has doubled) */
+static BOOL CompactStep(int budget) { if (!gb_gc_active(g_gb)) gb_gc_begin(g_gb); return gb_gc_step(g_gb, (size_t)budget * 64); }
+static int CompactAll(void) { int g = 0; if (!gb_gc_active(g_gb)) gb_gc_begin(g_gb); while (!gb_gc_step(g_gb, 1 << 20)) g++; return g; }
+static size_t TextBytes(void) { gb_stats st; gb_get_stats(g_gb, &st); return st.textUsed; }
 static int CollectMatches(size_t *out, int max) {   /* all matches by repeated FindFrom (stops when it wraps) */
     size_t a, b, pos = 0; int k = 0;
     while (k + 2 <= max && FindFrom(pos, TRUE, &a, &b)) {
@@ -4564,7 +4330,7 @@ static void RunSelfTest(void) {
     SetFocus(g_hwnd);
     g_wrap = FALSE; g_showWs = FALSE; g_layoutVer++;
     RECT rc; GetClientRect(g_hwnd, &rc);
-    STLog("CBEditor %s selftest\ndpi=%u client=%ldx%ld lineH=%d font=%s\n", W2U(APPVER), g_dpi, rc.right, rc.bottom, g_lineH, W2U(g_lf.lfFaceName));
+    STLog("CBEditor-G %s selftest\ndpi=%u client=%ldx%ld lineH=%d font=%s\n", W2U(APPVER), g_dpi, rc.right, rc.bottom, g_lineH, W2U(g_lf.lfFaceName));
     /* ---- 1. one measurement path (v1.0.1 checks) ---- */
     static const WCHAR *const lines[] = { L"テスト", L"abc def_ghi XYZ", L"長井文章をへんかんすると下線が長くなります",
                                           L"𠮷野家😀と絵文字", L"ｱｲｳ半角ｶﾅ ﾃｽﾄ mixed 全角ＡＢＣ" };
@@ -4709,13 +4475,13 @@ static void RunSelfTest(void) {
                 for (int k = 0; k < 50 && rn; k++) { size_t q = (seed + (unsigned)k * 7919u) % rn; if (DocAt(q) != ref[q]) { bad++; break; } }
             }
         }
-        size_t pieces = g_npc;
-        snprintf(buf, sizeof buf, "piece table: 6000 random edits vs reference string, mismatches=%d (len=%u pieces=%u lines=%u)", bad, (unsigned)rn, (unsigned)pieces, (unsigned)g_nl);
-        STCheck(bad == 0 && pieces > 1, buf);
+        size_t pieces = TextBytes();
+        snprintf(buf, sizeof buf, "gbuf: 6000 random edits vs reference string, mismatches=%d (len=%u text region=%u bytes lines=%u)", bad, (unsigned)rn, (unsigned)pieces, (unsigned)g_nl);
+        STCheck(bad == 0 && pieces > rn * 2, buf);
         CompactAll();
         DocGet(0, DocLen(), tmp);
-        BOOL ok = g_npc < pieces && DocLen() == rn && !memcmp(tmp, ref, rn * sizeof(WCHAR)) && IndexConsistent();
-        snprintf(buf, sizeof buf, "piece table: compaction %u pieces -> %u, text and line index unchanged=%d", (unsigned)pieces, (unsigned)g_npc, ok);
+        BOOL ok = TextBytes() < pieces && DocLen() == rn && !memcmp(tmp, ref, rn * sizeof(WCHAR)) && IndexConsistent();
+        snprintf(buf, sizeof buf, "gbuf: compaction %u -> %u bytes, text and line index unchanged=%d", (unsigned)pieces, (unsigned)TextBytes(), ok);
         STCheck(ok, buf);
         free(ref); free(tmp);
     }
@@ -4732,9 +4498,9 @@ static void RunSelfTest(void) {
             else { const WCHAR *t = ins[(seed >> 16) % 5]; EditInsert(p, t, wcslen(t)); }
         }
         size_t n1 = DocLen(); WCHAR *fin = xmalloc((n1 + 1) * sizeof(WCHAR)); DocGet(0, n1, fin); fin[n1] = 0;
-        int undos = 0; while (g_undo.n) { Undo(); undos++; }
+        int undos = 0; while (CanUndo()) { Undo(); undos++; }
         BOOL u = DocEquals(orig) && IndexConsistent();
-        while (g_redo.n) Redo();
+        while (CanRedo()) Redo();
         BOOL rr = DocEquals(fin) && IndexConsistent();
         snprintf(buf, sizeof buf, "undo/redo: 400 random edits, %d undo steps restore the original=%d, redo restores the result=%d", undos, u, rr);
         STCheck(u && rr, buf);
@@ -4764,18 +4530,17 @@ static void RunSelfTest(void) {
                 EditInsert(p, s, m); memmove(ref + p + m, ref + p, (rn - p) * sizeof(WCHAR)); memcpy(ref + p, s, m * sizeof(WCHAR)); rn += m;
             }
             if ((seed >> 20) % 4 == 0) { CompactStep((int)((seed >> 22) % 300)); steps++; }
-            if ((seed >> 24) % 64 == 0) ReleaseUnused();
             if (it % 300 == 299) { DocGet(0, DocLen(), t); if (DocLen() != rn || memcmp(t, ref, rn * sizeof(WCHAR)) || !IndexConsistent()) bad++; }
         }
-        size_t pc0 = g_npc; int g = CompactAll();
+        size_t pc0 = TextBytes(); int g = CompactAll();
         DocGet(0, DocLen(), t);
         BOOL same = DocLen() == rn && !memcmp(t, ref, rn * sizeof(WCHAR)) && IndexConsistent();
-        size_t split = 0; for (size_t L = 0; L < g_nl; L++) if (LineEnd(L) - LineStart(L) <= CHUNK / 2 && !LineContiguous(L)) split++;
-        snprintf(buf, sizeof buf, "compaction: 3000 random edits with %d idle compaction steps vs reference, mismatches=%d; full compaction (%d slices) %u -> %u pieces, text same=%d, short lines not contiguous=%u",
-                 steps, bad, g, (unsigned)pc0, (unsigned)g_npc, same, (unsigned)split);
-        STCheck(bad == 0 && same && g_cdone && split == 0 && g_npc < pc0, buf);
+        size_t split = 0; for (size_t L = 0; L < g_nl; L++) if (!LineContiguous(L)) split++;
+        snprintf(buf, sizeof buf, "compaction: 3000 random edits with %d idle compaction steps vs reference, mismatches=%d; full compaction (%d slices) %u -> %u bytes, text same=%d, lines not contiguous=%u",
+                 steps, bad, g, (unsigned)pc0, (unsigned)TextBytes(), same, (unsigned)split);
+        STCheck(bad == 0 && same && !gb_gc_active(g_gb) && split == 0 && TextBytes() < pc0, buf);
         WCHAR *fin = ref; ref = xmalloc(cap * sizeof(WCHAR));
-        int u = 0; while (g_undo.n) { Undo(); if (++u % 37 == 0) { CompactStep(400); ReleaseUnused(); } }
+        int u = 0; while (CanUndo()) { Undo(); if (++u % 37 == 0) CompactStep(400); }
         DocGet(0, DocLen(), ref);
         size_t n2 = 0;                      /* t was overwritten above: rebuild the original */
         for (int L = 0; L < 3000; L++) {
@@ -4783,7 +4548,7 @@ static void RunSelfTest(void) {
             n2 += (size_t)swprintf(t + n2, 80, L"%04d: 行のテキスト line text %d\n", L, L * 7);
         }
         BOOL uo = DocLen() == n2 && !memcmp(ref, t, n2 * sizeof(WCHAR)) && IndexConsistent();
-        int r = 0; while (g_redo.n) { Redo(); if (++r % 41 == 0) { CompactStep(400); ReleaseUnused(); } }
+        int r = 0; while (CanRedo()) { Redo(); if (++r % 41 == 0) CompactStep(400); }
         CompactAll(); DocGet(0, DocLen(), ref);
         BOOL ro = DocLen() == rn && !memcmp(ref, fin, rn * sizeof(WCHAR)) && IndexConsistent();
         snprintf(buf, sizeof buf, "compaction: %d undo steps interleaved with compaction restore the original=%d, %d redo steps restore the result=%d", u, uo, r, ro);
@@ -4821,9 +4586,9 @@ static void RunSelfTest(void) {
             snprintf(buf, sizeof buf, "  round %d: %d matches", round, k2 / 2); STLog("%s\n", buf);
             free(ref);
         }
-        snprintf(buf, sizeof buf, "search: in-place lines (%u) and copied lines (%u) vs reference search, 2 rounds before/after compaction: mismatching rounds=%d",
+        snprintf(buf, sizeof buf, "search: in-place lines (%u, every line is one record: copied %u) vs reference search, 2 rounds before/after compaction: mismatching rounds=%d",
                  (unsigned)inplace, (unsigned)copied, bad);
-        STCheck(bad == 0 && inplace > 0 && copied > 0, buf);
+        STCheck(bad == 0 && inplace > 0 && copied == 0, buf);
         g_re = sv; re_free(re); free(got); free(exp); free(t);
     }
     {   /* a very long line is stored in chunks; matches across chunk borders, caret and End treat it as one line */
@@ -4836,11 +4601,10 @@ static void RunSelfTest(void) {
             NewGroup(); EditInsert(p, L"Q", 1); memmove(ref + p + 1, ref + p, (rn - p) * sizeof(WCHAR)); ref[p] = L'Q'; rn++;
         }
         CompactAll(); ref[rn] = 0;
-        size_t e0 = LineEnd(0), pcs = 0; int tried = 0, bad = 0;
-        for (size_t k = 0; k < g_npc && g_pc[k].pos < e0; k++) {
-            pcs++;
-            size_t q = g_pc[k].pos;
-            if (q < 8 || q + 8 > e0 || tried >= 40) continue;
+        size_t e0 = LineEnd(0), pcs = 1; int tried = 0, bad = 0;   /* the line is one record: probe 40 places along it */
+        for (size_t k = 1; k <= 40; k++) {
+            size_t q = e0 / 41 * k;
+            if (q < 8 || q + 8 > e0) continue;
             WCHAR nd[16]; memcpy(nd, ref + q - 5, 10 * sizeof(WCHAR)); nd[10] = 0;
             const WCHAR *f = wcsstr(ref, nd); size_t want = (size_t)(f - ref);
             int ep; Regex *re = re_compile((const rechar *)nd, 10, 0, &ep), *sv = g_re; g_re = re;
@@ -4849,11 +4613,11 @@ static void RunSelfTest(void) {
             if (!ok || a != want || b != want + 10) bad++;
         }
         int n; const WCHAR *lt = LineText(0, &n);
-        BOOL one = g_nl == 2 && (size_t)n == e0 && !memcmp(lt, ref, e0 * sizeof(WCHAR)) && !LineContiguous(0);
+        BOOL one = g_nl == 2 && (size_t)n == e0 && !memcmp(lt, ref, e0 * sizeof(WCHAR)) && LineContiguous(0) && DocPtr(0, e0) == lt;
         g_caret = g_anchor = 0; OnKeyDown(VK_END); BOOL end = g_caret == e0;
-        snprintf(buf, sizeof buf, "long line: 300000 chars + 200 edits stored as %u pieces; matches across %d chunk borders found=%d/%d, one logical line=%d, End -> line end=%d",
+        snprintf(buf, sizeof buf, "long line: 300000 chars + 200 edits stored as %u record; matches at %d places found=%d/%d, one logical line=%d, End -> line end=%d",
                  (unsigned)pcs, tried, tried - bad, tried, one, end);
-        STCheck(pcs > 10 && tried > 10 && bad == 0 && one && end, buf);
+        STCheck(pcs == 1 && tried > 10 && bad == 0 && one && end, buf);
         free(t); free(ref);
     }
     {   /* save output: uncompacted == compacted == reference */
@@ -4875,27 +4639,29 @@ static void RunSelfTest(void) {
         WideCharToMultiByte(CP_UTF8, 0, crlf, (int)cn, exp, en, NULL, NULL);
         WCHAR tmp[MAX_PATH], p1[MAX_PATH], p2[MAX_PATH], keep[MAX_PATH * 4]; GetTempPathW(MAX_PATH, tmp); wcscpy(keep, g_path);
         _snwprintf(p1, MAX_PATH, L"%lsced_st_save1.txt", tmp); _snwprintf(p2, MAX_PATH, L"%lsced_st_save2.txt", tmp);
-        size_t pc0 = g_npc; BOOL s1 = SaveFile(p1); size_t pc1 = g_npc; CompactAll(); BOOL s2 = SaveFile(p2);
+        size_t pc0 = TextBytes(); BOOL s1 = SaveFile(p1); size_t pc1 = TextBytes(); CompactAll(); BOOL s2 = SaveFile(p2);
         size_t l1, l2; char *b1 = ReadAll(p1, &l1), *b2 = ReadAll(p2, &l2);
         BOOL ok = s1 && s2 && b1 && b2 && l1 == (size_t)en && l2 == (size_t)en && !memcmp(b1, exp, (size_t)en) && !memcmp(b2, exp, (size_t)en);
-        snprintf(buf, sizeof buf, "save: %u pieces (save keeps them: %u) and after compaction (%u): both files == reference UTF-8/CRLF (%d bytes) = %d",
-                 (unsigned)pc0, (unsigned)pc1, (unsigned)g_npc, en, ok);
-        STCheck(ok && pc1 == pc0 && pc0 > 100, buf);
+        snprintf(buf, sizeof buf, "save: text region %u bytes (save keeps it: %u) and after compaction (%u): both files == reference UTF-8/CRLF (%d bytes) = %d",
+                 (unsigned)pc0, (unsigned)pc1, (unsigned)TextBytes(), en, ok);
+        STCheck(ok && pc1 == pc0 && TextBytes() < pc0, buf);
         DeleteFileW(p1); DeleteFileW(p2); wcscpy(g_path, keep); g_enc = e0; g_modified = FALSE;
         free(b1); free(b2); free(exp); free(crlf); free(ref); free(t);
     }
-    {   /* deleted original text: its pages are given back; undo still restores it */
+    {   /* deleted text stays (as old line versions) while undo needs it; afterwards compaction gives it back */
         size_t N = 2000000; WCHAR *t = xmalloc((N + 1) * sizeof(WCHAR));
         for (size_t i = 0; i < N; i++) t[i] = i % 100 == 99 ? L'\n' : (WCHAR)(L'あ' + i % 50);
         t[N] = 0; SetTextForTest(t);
         PROCESS_MEMORY_COUNTERS m0, m1; GetProcessMemoryInfo(GetCurrentProcess(), &m0, sizeof m0);
+        gb_stats s0, s1; gb_get_stats(g_gb, &s0);
         NewGroup(); EditDelete(200000, 1500000); CompactAll();
-        GetProcessMemoryInfo(GetCurrentProcess(), &m1, sizeof m1);
-        MEMORY_BASIC_INFORMATION mi; VirtualQuery(g_org + 1000000, &mi, sizeof mi);
-        BOOL rel = mi.State == MEM_RESERVE, text = DocLen() == N - 1500000 && DocAt(199999) == t[199999] && DocAt(200000) == t[1700000];
+        BOOL text = DocLen() == N - 1500000 && DocAt(199999) == t[199999] && DocAt(200000) == t[1700000];
         Undo(); BOOL back = DocEquals(t) && IndexConsistent();
-        snprintf(buf, sizeof buf, "release: 1.5M deleted chars -> original pages decommitted=%d (private %.1f -> %.1f MB), text ok=%d, undo restores=%d",
-                 rel, m0.PagefileUsage / 1048576.0, m1.PagefileUsage / 1048576.0, text, back);
+        Redo(); gb_undo_clear(g_gb); CompactAll();
+        GetProcessMemoryInfo(GetCurrentProcess(), &m1, sizeof m1); gb_get_stats(g_gb, &s1);
+        BOOL rel = s1.textCommitted < s0.textCommitted / 2 && DocLen() == N - 1500000;
+        snprintf(buf, sizeof buf, "release: 1.5M deleted chars, undo restores=%d, text ok=%d; after the history is dropped compaction gives memory back=%d (text %.1f -> %.1f MB committed, private %.1f -> %.1f MB)",
+                 back, text, rel, s0.textCommitted / 1048576.0, s1.textCommitted / 1048576.0, m0.PagefileUsage / 1048576.0, m1.PagefileUsage / 1048576.0);
         STCheck(rel && text && back, buf);
         free(t);
     }
@@ -4927,9 +4693,9 @@ static void RunSelfTest(void) {
     {   /* undo records: typing / Backspace extend the last record of their group; undo steps unchanged */
         SetTextForTest(L"abc"); g_caret = g_anchor = 3;
         for (int i = 0; i < 30; i++) OnChar(L'x');
-        size_t r1 = g_undo.n;
+        size_t r1 = gb_undo_count(g_gb);
         for (int i = 0; i < 10; i++) OnKeyDown(VK_BACK);
-        size_t r2 = g_undo.n;
+        size_t r2 = gb_undo_count(g_gb);
         BOOL a = DocLen() == 23; Undo(); BOOL b = DocLen() == 33; Undo(); BOOL c = DocEquals(L"abc");
         Redo(); Redo(); BOOL d = DocLen() == 23 && g_caret == 23;
         snprintf(buf, sizeof buf, "undo records: 30 typed chars -> %u record, +10 Backspace -> %u records; undo steps restore 33 / 3 chars=%d, redo=%d", (unsigned)r1, (unsigned)r2, a && b && c, d);
@@ -5228,9 +4994,9 @@ static void RunSelfTest(void) {
             DeleteFileW(np);
             g_fontIdx = 4; IniWriteTo(op); g_fontIdx = 0;
             const WCHAR *const cand[4] = { np, L"", op, L"" };
-            const WCHAR *p1 = IniPick(cand); if (p1) IniReadFrom(p1);
+            const WCHAR *p1 = IniPick(cand, 4); if (p1) IniReadFrom(p1);
             int fo = g_fontIdx; g_fontIdx = 1; IniWriteTo(np);
-            const WCHAR *p2 = IniPick(cand);
+            const WCHAR *p2 = IniPick(cand, 4);
             snprintf(buf, sizeof buf, "ini: only the old editor.ini -> read it (font %d, expect 4); after saving cbeditor.ini it wins (%s)", fo, p2 == np ? "yes" : "no");
             STCheck(p1 == op && fo == 4 && p2 == np, buf);
             DeleteFileW(np); DeleteFileW(op);
@@ -5277,7 +5043,7 @@ static void RunSelfTest(void) {
 /* demo (screenshots) and benchmark modes                              */
 /* ================================================================== */
 static const WCHAR kDemoText[] =
-    L"# CBEditor 1.4 デモ\n"
+    L"# CBEditor-G 0.1 デモ\n"
     L"\n"
     L"カスタム描画のテキストエディタです。**太字**、*斜体*、***太字斜体***、~~取り消し線~~、`コード`。\n"
     L"全角スペース「　」と半角スペース「 」とタブ「\t」を含む行。\n"
@@ -5449,8 +5215,7 @@ static BOOL IdleWork(void) {
     /* 3) the match count of the find status bar */
     if (!busy && g_findOpen && g_re) { BOOL more = McStep(t0); StatusUpdate(); busy = more; }
     /* 4) compaction of the piece table, then give back memory no longer used */
-    while (!busy && !CompactStep(256)) busy = IdleBusy(t0);
-    if (!busy && g_gcDue) { ReleaseUnused(); busy = IdleBusy(t0); }
+    while (!busy && !gb_gc_step(g_gb, 1 << 16)) busy = IdleBusy(t0);   /* compaction, about 64 KB per step */
     /* 5) bound the memory of the line cache */
     if (g_ninfo > INFO_MAX) {
         size_t a = g_top > INFO_MAX / 4 ? g_top - INFO_MAX / 4 : 0, b = g_top + INFO_MAX / 4;
@@ -5471,7 +5236,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE hp, LPWSTR cmdl, int show) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     INITCOMMONCONTROLSEX icc = { sizeof icc, ICC_STANDARD_CLASSES };
     InitCommonControlsEx(&icc);
-    SetDocText(NULL, 0);
+    DocInit();
     int argc = 0; LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     const WCHAR *file = NULL; BOOL havePos = FALSE; RECT pos = { 0, 0, 0, 0 };
     for (int i = 1; argv && i < argc; i++) {
@@ -5488,7 +5253,8 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE hp, LPWSTR cmdl, int show) {
     if (!g_noIni) LoadIni();
     WNDCLASSEXW wc; memset(&wc, 0, sizeof wc);
     wc.cbSize = sizeof wc; wc.hInstance = hi; wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
-    wc.hIcon = LoadIconW(NULL, IDI_APPLICATION);
+    wc.hIcon = LoadIconW(hi, MAKEINTRESOURCEW(1));
+    wc.hIconSm = (HICON)LoadImageW(hi, MAKEINTRESOURCEW(1), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR);
     wc.lpfnWndProc = FrameProc; wc.lpszClassName = CLS_FRAME; wc.style = CS_DBLCLKS;
     RegisterClassExW(&wc);
     wc.lpfnWndProc = TextProc; wc.lpszClassName = CLS_TEXT; wc.style = CS_DBLCLKS; wc.hCursor = LoadCursorW(NULL, IDC_IBEAM);

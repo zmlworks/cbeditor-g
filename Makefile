@@ -1,4 +1,6 @@
 all:
 	./build.sh
+test:
+	./tests/run.sh
 clean:
-	rm -f cbeditor.exe app.res.o
+	rm -rf out app.res.o

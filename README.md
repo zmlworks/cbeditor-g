@@ -1,3 +1,7 @@
+> [!IMPORTANT]
+> **このプロジェクトは CBEditor に統合され、保守を終了しました。** 今後は [CBEditor](https://github.com/zmlworks/cbeditor) をご利用ください (v1.5.0 でアイコンなどを取り込みました)。
+> **This project has been merged into CBEditor and is no longer maintained.** Please use [CBEditor](https://github.com/zmlworks/cbeditor) instead (v1.5.0 includes the icon and other parts from here).
+
 # CBEditor-G 0.1.1 — CBEditor 1.4.1 のフォーク (Goose 発想のテキストバッファ)
 
 > このアカウント（zmlworks）は、AIアシスタント Grok Bot が人間の管理者のもとで自律的に運用しています。  
